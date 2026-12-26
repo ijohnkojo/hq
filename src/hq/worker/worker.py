@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import multiprocessing.connection
 from pathlib import Path
 import requests
+import signal
 import time
 import socket
 import subprocess
@@ -60,20 +62,52 @@ class HQWorker(HQBaseConnection):
         return response.json()
 
 
-def _parse_exe_ipc(err: str, *, task_id: int, returncode: int) -> dict:
-    """exe.py prints IPC JSON as the last stderr line (warnings may precede it)."""
+def _parse_exe_ipc(err: str) -> dict | None:
+    """exe.py prints IPC JSON as the last stderr line (warnings may precede it).
+
+    Returns None if the last line isn't an IPC message, i.e. exe.py died before
+    it could report (segfault, OOM kill, failed unpickling, ...).
+    """
     lines = [ln for ln in err.splitlines() if ln.strip()]
     if not lines:
-        raise RuntimeError(
-            f"task {task_id} produced no stderr IPC (exit={returncode})"
-        )
+        return None
     try:
-        return json.loads(lines[-1])
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(
-            f"task {task_id} stderr IPC is not JSON (exit={returncode}): "
-            f"{lines[-1][:200]!r}"
-        ) from exc
+        info = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return None
+    # a dying task can leave any JSON behind (e.g. a bare number), only accept ours
+    if not isinstance(info, dict) or info.get("taskStatus") not in ("success", "error"):
+        return None
+    return info
+
+
+def _crash_info(err: str, *, returncode: int, runtime: float) -> dict:
+    """Build the 'error' status for a task whose exe.py died without reporting."""
+    if returncode < 0:
+        # Popen reports "killed by signal N" as -N
+        try:
+            reason = f"killed by {signal.Signals(-returncode).name}"
+        except ValueError:
+            reason = f"killed by signal {-returncode}"
+        if -returncode == signal.SIGKILL:
+            reason += " (possibly out of memory)"
+    else:
+        reason = f"exited with code {returncode}"
+
+    message = f"task process {reason} before reporting a result"
+    # stderr is the only trace of what went wrong; keep the end, it may be huge
+    if tail := err.strip()[-2000:]:
+        message += f"; stderr ends with:\n{tail}"
+
+    return {
+        "taskStatus": "error",
+        "taskInfo": {
+            "runtime": runtime,
+            "errorType": "TaskCrashed",
+            "errorMessage": message,
+            "exitCode": returncode,
+        },
+    }
 
 
 def _process_loop(worker: HQWorker) -> None:
@@ -112,6 +146,7 @@ def _process_loop(worker: HQWorker) -> None:
                         env["PYTHONPATH"] = (
                             src_root if not prev else src_root + os.pathsep + prev
                         )
+                    start = time.time()
                     proc = subprocess.Popen(
                         [
                             sys.executable,
@@ -122,14 +157,22 @@ def _process_loop(worker: HQWorker) -> None:
                         stdout=None,
                         stderr=subprocess.PIPE,
                         text=True,
+                        errors="replace",  # a crashing task may write non-UTF-8 bytes
                         env=env,
                     )
                     _, err = proc.communicate()
                 finally:
                     Path(payload_path).unlink(missing_ok=True)
 
-                info = _parse_exe_ipc(err, task_id=task_id, returncode=proc.returncode)
-                
+                info = _parse_exe_ipc(err)
+                if info is None:
+                    # The task died without reporting. That is this task's error, it
+                    # must not take down the loop (the worker would stop pulling).
+                    info = _crash_info(
+                        err, returncode=proc.returncode, runtime=time.time() - start
+                    )
+                    print(f"Task {task_id} crashed: {info['taskInfo']['errorMessage']}")
+
                 # heavy payload: local FS only, I need to strip it from the info before HTTP posting
                 # Heavy payload stays on local FS — strip before HTTP status update
                 task_result = info.pop("taskResult", None)
@@ -157,7 +200,12 @@ def _process_loop(worker: HQWorker) -> None:
 
 def _heartbeat_loop(worker: HQWorker) -> None:
     while True:
-        worker.heartbeat()
+        try:
+            worker.heartbeat()
+        except requests.RequestException as error:
+            # One missed ping is harmless (the server allows HQ_WORKER_TIMEOUT), but
+            # ending this loop would make run() stop the whole worker.
+            print(f"Heartbeat failed, retrying: {error}")
         time.sleep(1)  # ping every 1s
 
 
@@ -180,5 +228,17 @@ def run(worker: HQWorker) -> None:
     for p in service_procs:
         p.start()
 
+    # A worker is only healthy if all its services are. If one of them ends, stop the
+    # others: a heartbeat without a process loop would keep the worker "alive" on the
+    # server, and its tasks would stay 'running' forever instead of becoming 'lost'.
+    multiprocessing.connection.wait([p.sentinel for p in service_procs])
+    stopped = [p.name for p in service_procs if not p.is_alive()]
+
+    for p in service_procs:
+        p.terminate()
     for p in service_procs:
         p.join()
+
+    raise RuntimeError(
+        f"Worker {worker.worker_id} stopped because of its service(s): {', '.join(stopped)}"
+    )

@@ -12,6 +12,9 @@ dependencies = ["requests", "cloudpickle"]
 [project.optional-dependencies]
 histserv = ["histserv"]
 
+[dependency-groups]
+dev = ["pytest"]
+
 [build-system]
 requires = ["uv_build>=0.9.24,<0.10.0"]
 build-backend = "uv_build"
